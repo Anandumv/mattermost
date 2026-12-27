@@ -84,6 +84,7 @@ const useSubmit = (
     postId?: string,
     propertyValues?: Array<{field_id: string; value: unknown}>,
     isSubmitBlocked?: () => boolean,
+    onSuccessfulSubmit?: () => void,
 ) => {
     const getGroupMentions = useGroups(channelId, draft.message);
 
@@ -267,6 +268,8 @@ const useSubmit = (
             return {error: (err as {message?: string} | null)?.message ?? String(err)};
         }
 
+        onSuccessfulSubmit?.();
+
         if (!rootId && !schedulingInfo && !isInEditMode) {
             dispatch(scrollPostListToBottom());
         }
@@ -303,6 +306,7 @@ const useSubmit = (
         editingPostRefocusId,
         propertyValues,
         isSubmitBlocked,
+        onSuccessfulSubmit,
     ]);
 
     const setUpdatedFileIds = useCallback((draft: PostDraft) => {

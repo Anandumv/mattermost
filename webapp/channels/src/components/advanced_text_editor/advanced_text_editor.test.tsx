@@ -17,6 +17,7 @@ import Permissions from 'mattermost-redux/constants/permissions';
 import {onSubmit} from 'actions/views/create_comment';
 import type {OnSubmitOptions} from 'actions/views/create_comment';
 import {quoteTextInDraft, removeDraft, updateDraft} from 'actions/views/drafts';
+import {editPost} from 'actions/views/posts';
 
 import type {FileUpload} from 'components/file_upload/file_upload';
 import type Textbox from 'components/textbox/textbox';
@@ -44,6 +45,16 @@ jest.mock('actions/views/create_comment', () => ({
     onSubmit: jest.fn(() => () => Promise.resolve({data: true})),
 }));
 
+const mockReadAloud = jest.fn();
+jest.mock('hooks/useReadout', () => ({
+    useReadout: () => mockReadAloud,
+}));
+
+jest.mock('actions/views/posts', () => ({
+    ...jest.requireActual('actions/views/posts'),
+    editPost: jest.fn(() => () => Promise.resolve({data: true})),
+}));
+
 jest.mock('utils/exec_commands.ts', () => ({
     focusAndInsertText: (element: HTMLElement, text: string) => {
         element.focus();
@@ -64,6 +75,7 @@ jest.mock('utils/exec_commands.ts', () => ({
 const mockedRemoveDraft = jest.mocked(removeDraft);
 const mockedUpdateDraft = jest.mocked(updateDraft);
 const mockedOnSubmit = jest.mocked(onSubmit);
+const mockedEditPost = jest.mocked(editPost);
 
 const currentUserId = 'current_user_id';
 const channelId = 'current_channel_id';
@@ -3909,6 +3921,151 @@ describe('components/avanced_text_editor/advanced_text_editor', () => {
                 await stageClassification();
                 expect(screen.getByTestId('post-attribute-chip-classification')).toBeInTheDocument();
             });
+        });
+    });
+
+    describe('message sent status live region', () => {
+        beforeEach(() => {
+            mockReadAloud.mockClear();
+            mockedEditPost.mockClear();
+        });
+
+        const getMessageStatus = () => screen.getByTestId('messageSentStatus');
+
+        it('announces Message Sent after a successful submit', async () => {
+            renderWithContext(
+                <AdvancedTextEditor
+                    {...baseProps}
+                />,
+                initialState,
+            );
+
+            fireEvent.input(screen.getByTestId('post_textbox'), {target: {value: 'hello'}});
+            await userEvent.click(screen.getByTestId('SendMessageButton'));
+
+            await waitFor(() => {
+                expect(getMessageStatus().textContent).toBe('Message Sent');
+            });
+            expect(mockReadAloud).not.toHaveBeenCalled();
+        });
+
+        it('re-announces successive sends with a trailing NBSP, not the literal &nbsp; text', async () => {
+            renderWithContext(
+                <AdvancedTextEditor
+                    {...baseProps}
+                />,
+                initialState,
+            );
+
+            const textbox = screen.getByTestId('post_textbox');
+            const sendButton = screen.getByTestId('SendMessageButton');
+
+            fireEvent.input(textbox, {target: {value: 'first'}});
+            await userEvent.click(sendButton);
+            await waitFor(() => {
+                expect(getMessageStatus().textContent).toBe('Message Sent');
+            });
+
+            fireEvent.input(textbox, {target: {value: 'second'}});
+            await userEvent.click(sendButton);
+            await waitFor(() => {
+                expect(getMessageStatus().textContent).toBe('Message Sent\u00A0');
+            });
+            expect(getMessageStatus().textContent).not.toContain('&nbsp;');
+        });
+
+        it('does not announce Message Sent when submit fails', async () => {
+            mockedOnSubmit.mockImplementationOnce((() => () => Promise.resolve({
+                error: {message: 'failed', server_error_id: 'api.error'},
+            })) as unknown as typeof onSubmit);
+
+            renderWithContext(
+                <AdvancedTextEditor
+                    {...baseProps}
+                />,
+                initialState,
+            );
+
+            fireEvent.input(screen.getByTestId('post_textbox'), {target: {value: 'will fail'}});
+            await userEvent.click(screen.getByTestId('SendMessageButton'));
+
+            await waitFor(() => {
+                expect(mockedOnSubmit).toHaveBeenCalled();
+            });
+            await act(async () => {
+                await Promise.resolve();
+            });
+            expect(getMessageStatus().textContent).toBe('');
+            expect(mockReadAloud).not.toHaveBeenCalled();
+        });
+
+        it('does not announce Message Sent when a reply root post is deleted', async () => {
+            mockedOnSubmit.mockClear();
+            const rootId = 'deleted_root_id';
+            renderWithContext(
+                <AdvancedTextEditor
+                    {...baseProps}
+                    rootId={rootId}
+                />,
+                mergeObjects(initialState, {
+                    entities: {
+                        posts: {
+                            posts: {
+                                [rootId]: TestHelper.getPostMock({
+                                    id: rootId,
+                                    channel_id: channelId,
+                                    delete_at: 1,
+                                    state: 'DELETED' as const,
+                                }),
+                            },
+                        },
+                    },
+                }),
+            );
+
+            fireEvent.input(screen.getByPlaceholderText('Reply to this thread...'), {target: {value: 'I can take it'}});
+            await userEvent.click(screen.getByTestId('SendMessageButton'));
+
+            await act(async () => {
+                await Promise.resolve();
+            });
+            expect(mockedOnSubmit).not.toHaveBeenCalled();
+            expect(getMessageStatus().textContent).toBe('');
+            expect(mockReadAloud).not.toHaveBeenCalled();
+        });
+
+        it('announces Message Sent through Readout after a successful edit', async () => {
+            const editStorageKey = StoragePrefixes.EDIT_DRAFT + 'post_id';
+            renderWithContext(
+                <AdvancedTextEditor
+                    {...baseProps}
+                    isInEditMode={true}
+                    postId='post_id'
+                    storageKey={editStorageKey}
+                />,
+                mergeObjects(initialState, {
+                    storage: {
+                        storage: {
+                            [editStorageKey]: {
+                                value: TestHelper.getPostDraftMock({
+                                    message: 'edited message',
+                                    channelId,
+                                }),
+                            },
+                        },
+                    },
+                }),
+            );
+
+            await userEvent.click(screen.getByText('Save'));
+
+            await waitFor(() => {
+                expect(mockedEditPost).toHaveBeenCalled();
+            });
+            await waitFor(() => {
+                expect(mockReadAloud).toHaveBeenCalledWith('Message Sent');
+            });
+            expect(getMessageStatus().textContent).toBe('');
         });
     });
 });
