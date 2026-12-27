@@ -233,6 +233,11 @@ var searchPostStoreTests = []searchTest{
 		Tags: []string{EnginePostgres},
 	},
 	{
+		Name: "Should be able to search words inside angle brackets",
+		Fn:   testSearchWordsInAngleBrackets,
+		Tags: []string{EnginePostgres},
+	},
+	{
 		Name: "Should be able to search the number part of a hyphenated term",
 		Fn:   testSearchNumberInHyphenatedTerm,
 		Tags: []string{EngineAll},
@@ -2070,6 +2075,82 @@ func testSearchTermsWithDashes(t *testing.T, th *SearchTestHelper) {
 
 		require.Len(t, results.Posts, 1)
 		th.checkPostInSearchResults(t, p3.Id, results.Posts)
+	})
+}
+
+func testSearchWordsInAngleBrackets(t *testing.T, th *SearchTestHelper) {
+	p1, err := th.createPost(th.User.Id, th.ChannelBasic.Id, "The <CheckoutForm> component crashes on submit", "", model.PostTypeDefault, 0, false)
+	require.NoError(t, err)
+	p2, err := th.createPost(th.User.Id, th.ChannelBasic.Id, "Also seen in CheckoutForm on mobile", "", model.PostTypeDefault, 0, false)
+	require.NoError(t, err)
+	p3, err := th.createPost(th.User.Id, th.ChannelBasic.Id, "Press <Escape> to close", "", model.PostTypeDefault, 0, false)
+	require.NoError(t, err)
+	p4, err := th.createPost(th.User.Id, th.ChannelBasic.Id, "Returns Optional<Invoice> now", "", model.PostTypeDefault, 0, false)
+	require.NoError(t, err)
+	p5, err := th.createPost(th.User.Id, th.ChannelBasic.Id, "Use the <tenant> placeholder in the URL", "", model.PostTypeDefault, 0, false)
+	require.NoError(t, err)
+	p6, err := th.createPost(th.User.Id, th.ChannelBasic.Id, "Wrap in <span class=x> please", "", model.PostTypeDefault, 0, false)
+	require.NoError(t, err)
+	p7, err := th.createPost(th.User.Id, th.ChannelBasic.Id, "plain a<b comparison", "", model.PostTypeDefault, 0, false)
+	require.NoError(t, err)
+	p8, err := th.createPost(th.User.Id, th.ChannelBasic.Id, "rich text stores &lt;CheckoutForm&gt; as entities", "", model.PostTypeDefault, 0, false)
+	require.NoError(t, err)
+	defer th.deleteUserPosts(th.User.Id)
+
+	t.Run("Search finds both bare and angle-bracketed component names", func(t *testing.T) {
+		params := &model.SearchParams{Terms: "CheckoutForm"}
+		results, err := th.Store.Post().SearchPostsForUser(th.Context, []*model.SearchParams{params}, th.User.Id, th.Team.Id, 0, 20)
+		require.NoError(t, err)
+
+		require.Len(t, results.Posts, 3)
+		th.checkPostInSearchResults(t, p1.Id, results.Posts)
+		th.checkPostInSearchResults(t, p2.Id, results.Posts)
+		th.checkPostInSearchResults(t, p8.Id, results.Posts)
+	})
+
+	t.Run("Search finds a word wrapped as a standalone tag", func(t *testing.T) {
+		params := &model.SearchParams{Terms: "Escape"}
+		results, err := th.Store.Post().SearchPostsForUser(th.Context, []*model.SearchParams{params}, th.User.Id, th.Team.Id, 0, 20)
+		require.NoError(t, err)
+
+		require.Len(t, results.Posts, 1)
+		th.checkPostInSearchResults(t, p3.Id, results.Posts)
+	})
+
+	t.Run("Search finds a type parameter inside angle brackets", func(t *testing.T) {
+		params := &model.SearchParams{Terms: "Invoice"}
+		results, err := th.Store.Post().SearchPostsForUser(th.Context, []*model.SearchParams{params}, th.User.Id, th.Team.Id, 0, 20)
+		require.NoError(t, err)
+
+		require.Len(t, results.Posts, 1)
+		th.checkPostInSearchResults(t, p4.Id, results.Posts)
+	})
+
+	t.Run("Search finds a lowercase placeholder inside angle brackets", func(t *testing.T) {
+		params := &model.SearchParams{Terms: "tenant"}
+		results, err := th.Store.Post().SearchPostsForUser(th.Context, []*model.SearchParams{params}, th.User.Id, th.Team.Id, 0, 20)
+		require.NoError(t, err)
+
+		require.Len(t, results.Posts, 1)
+		th.checkPostInSearchResults(t, p5.Id, results.Posts)
+	})
+
+	t.Run("Search finds words from a tag that includes attributes", func(t *testing.T) {
+		params := &model.SearchParams{Terms: "span"}
+		results, err := th.Store.Post().SearchPostsForUser(th.Context, []*model.SearchParams{params}, th.User.Id, th.Team.Id, 0, 20)
+		require.NoError(t, err)
+
+		require.Len(t, results.Posts, 1)
+		th.checkPostInSearchResults(t, p6.Id, results.Posts)
+	})
+
+	t.Run("Search still finds words around a bare less-than", func(t *testing.T) {
+		params := &model.SearchParams{Terms: "comparison"}
+		results, err := th.Store.Post().SearchPostsForUser(th.Context, []*model.SearchParams{params}, th.User.Id, th.Team.Id, 0, 20)
+		require.NoError(t, err)
+
+		require.Len(t, results.Posts, 1)
+		th.checkPostInSearchResults(t, p7.Id, results.Posts)
 	})
 }
 

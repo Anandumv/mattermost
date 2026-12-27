@@ -2445,7 +2445,15 @@ func (s *SqlPostStore) search(logger mlog.LoggerIFace, teamId string, userId str
 		}
 
 		textSearchCfg := s.pgDefaultTextSearchConfig
-		searchClause := fmt.Sprintf("to_tsvector('%[1]s', %[2]s) @@  to_tsquery('%[1]s', ?)", textSearchCfg, searchType)
+		// PostgreSQL's default text search parser treats <...> as HTML/XML tags and
+		// discards them, so words like CheckoutForm in "<CheckoutForm>" never enter
+		// the tsvector. Replace angle brackets with spaces so those words are
+		// indexed the same way search terms already neutralize <> via specialSearchChars.
+		searchDocument := searchType
+		if searchType == "Message" {
+			searchDocument = fmt.Sprintf("translate(%s, '<>', '  ')", searchType)
+		}
+		searchClause := fmt.Sprintf("to_tsvector('%[1]s', %[2]s) @@  to_tsquery('%[1]s', ?)", textSearchCfg, searchDocument)
 		baseQuery = baseQuery.Where(searchClause, tsQueryClause)
 	}
 
