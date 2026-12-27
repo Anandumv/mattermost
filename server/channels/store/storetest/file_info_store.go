@@ -5,6 +5,7 @@ package storetest
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -1560,6 +1561,65 @@ func testRestoreUndeleteForPostByIds(t *testing.T, rctx request.CTX, ss store.St
 }
 
 func testFileInfoSearch(t *testing.T, rctx request.CTX, ss store.Store) {
+	t.Run("should find files by extracted content including oversized content", func(t *testing.T) {
+		teamID := model.NewId()
+		userID := model.NewId()
+
+		channel, err := ss.Channel().Save(rctx, &model.Channel{
+			TeamId:      teamID,
+			DisplayName: "Content Search Channel",
+			Name:        "content-search-" + model.NewId(),
+			Type:        model.ChannelTypeOpen,
+		}, -1)
+		require.NoError(t, err)
+
+		_, err = ss.Channel().SaveMember(rctx, &model.ChannelMember{
+			ChannelId:   channel.Id,
+			UserId:      userID,
+			NotifyProps: model.GetDefaultChannelNotifyProps(),
+		})
+		require.NoError(t, err)
+
+		post, err := ss.Post().Save(rctx, &model.Post{
+			ChannelId: channel.Id,
+			UserId:    userID,
+			Message:   "file content search post",
+		})
+		require.NoError(t, err)
+
+		uniqueTerm := "uniquetoken" + model.NewId()
+		// Content larger than PostgreSQL's tsvector input limit (1 MiB) used to
+		// make file search fail or return empty results when the query called
+		// to_tsvector directly. safe_tsv_fn truncates so search still works.
+		oversizedContent := uniqueTerm + " " + strings.Repeat("padding ", 200000)
+		require.Greater(t, len(oversizedContent), 1048575)
+
+		fileInfo, err := ss.FileInfo().Save(rctx, &model.FileInfo{
+			PostId:    post.Id,
+			ChannelId: channel.Id,
+			CreatorId: userID,
+			Path:      "oversized-content.txt",
+			Name:      "oversized-content.txt",
+			Content:   oversizedContent,
+		})
+		require.NoError(t, err)
+		defer ss.FileInfo().PermanentDelete(rctx, fileInfo.Id)
+
+		paramsList := []*model.SearchParams{
+			{
+				Terms:               uniqueTerm,
+				InChannels:          []string{channel.Id},
+				SearchWithoutUserId: false,
+			},
+		}
+
+		results, err := ss.FileInfo().Search(rctx, paramsList, userID, teamID, 0, 100)
+		require.NoError(t, err)
+		require.NotNil(t, results)
+		_, found := results.FileInfos[fileInfo.Id]
+		assert.True(t, found, "oversized file content should be searchable via safe_tsv_fn")
+	})
+
 	t.Run("should exclude FileInfo records with PostIds in TemporaryPosts", func(t *testing.T) {
 		// Create team, channel, and user
 		teamID := model.NewId()

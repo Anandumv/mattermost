@@ -700,10 +700,14 @@ func (fs SqlFileInfoStore) Search(rctx request.CTX, paramsList []*model.SearchPa
 				queryTerms = "(" + strings.Join(strings.Fields(terms), " & ") + ")" + excludeClause
 			}
 
+			// Content must use safe_tsv_fn so the predicate matches
+			// idx_fileinfo_content_txt and oversized documents do not raise
+			// "string is too long for tsvector". Name predicates already match
+			// their GIN indexes via to_tsvector.
 			query = query.Where(sq.Or{
 				sq.Expr(fmt.Sprintf("to_tsvector('%[1]s', FileInfo.Name) @@  to_tsquery('%[1]s', ?)", fs.pgDefaultTextSearchConfig), queryTerms),
 				sq.Expr(fmt.Sprintf("to_tsvector('%[1]s', Translate(FileInfo.Name, '.,-', '   ')) @@  to_tsquery('%[1]s', ?)", fs.pgDefaultTextSearchConfig), queryTerms),
-				sq.Expr(fmt.Sprintf("to_tsvector('%[1]s', FileInfo.Content) @@  to_tsquery('%[1]s', ?)", fs.pgDefaultTextSearchConfig), queryTerms),
+				sq.Expr(fmt.Sprintf("safe_tsv_fn(FileInfo.Content) @@ to_tsquery('%[1]s', ?)", fs.pgDefaultTextSearchConfig), queryTerms),
 			})
 		}
 	}
