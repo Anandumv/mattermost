@@ -84,6 +84,7 @@ const useSubmit = (
     postId?: string,
     propertyValues?: Array<{field_id: string; value: unknown}>,
     isSubmitBlocked?: () => boolean,
+    onSuccessfulSubmit?: () => void,
 ) => {
     const getGroupMentions = useGroups(channelId, draft.message);
 
@@ -267,17 +268,23 @@ const useSubmit = (
             return {error: (err as {message?: string} | null)?.message ?? String(err)};
         }
 
+        onSuccessfulSubmit?.();
+
         if (!rootId && !schedulingInfo && !isInEditMode) {
             dispatch(scrollPostListToBottom());
         }
 
         if (isInEditMode) {
-            // Refocus the main textbox before unsetting edit mode
-            if (editingPostRefocusId) {
-                const element = document.getElementById(editingPostRefocusId);
-                element?.focus();
-            }
-            dispatch(unsetEditingPost());
+            // Defer unmount so the composer's aria-live status can be spoken first.
+            const refocusId = editingPostRefocusId;
+            window.setTimeout(() => {
+                if (refocusId) {
+                    document.getElementById(refocusId)?.focus();
+                }
+                dispatch(unsetEditingPost());
+                isDraftSubmitting.current = false;
+            }, 0);
+            return {};
         }
 
         isDraftSubmitting.current = false;
@@ -303,6 +310,7 @@ const useSubmit = (
         editingPostRefocusId,
         propertyValues,
         isSubmitBlocked,
+        onSuccessfulSubmit,
     ]);
 
     const setUpdatedFileIds = useCallback((draft: PostDraft) => {

@@ -7,10 +7,12 @@ import type {DeepPartial} from '@mattermost/types/utilities';
 
 import {Permissions} from 'mattermost-redux/constants';
 
+import {unsetEditingPost} from 'actions/post_actions';
 import {onSubmit} from 'actions/views/create_comment';
 import {openModal} from 'actions/views/modals';
+import {editPost} from 'actions/views/posts';
 
-import {renderHookWithContext} from 'tests/react_testing_utils';
+import {act, renderHookWithContext} from 'tests/react_testing_utils';
 import {ModalIdentifiers} from 'utils/constants';
 import {TestHelper} from 'utils/test_helper';
 
@@ -26,6 +28,16 @@ jest.mock('actions/views/modals', () => ({
 jest.mock('actions/views/create_comment', () => ({
     ...jest.requireActual('actions/views/create_comment'),
     onSubmit: jest.fn(() => () => Promise.resolve({data: true})),
+}));
+
+jest.mock('actions/views/posts', () => ({
+    ...jest.requireActual('actions/views/posts'),
+    editPost: jest.fn(() => () => Promise.resolve({data: true})),
+}));
+
+jest.mock('actions/post_actions', () => ({
+    ...jest.requireActual('actions/post_actions'),
+    unsetEditingPost: jest.fn(() => ({type: 'MOCK_UNSET_EDITING_POST'})),
 }));
 
 describe('useSubmit', () => {
@@ -48,7 +60,7 @@ describe('useSubmit', () => {
     const mockSetServerError: UseSubmitParams[7] = jest.fn();
     const mockSetShowPreview: UseSubmitParams[8] = jest.fn();
     const mockHandleDraftChange: UseSubmitParams[9] = jest.fn();
-    const mockPrioritySubmitCheck: UseSubmitParams[10] = jest.fn(() => false);
+    const mockPrioritySubmitCheck = jest.fn<boolean, [() => void]>(() => false);
     const mockAfterOptimisticSubmit: UseSubmitParams[11] = jest.fn();
     const mockAfterSubmit: UseSubmitParams[12] = jest.fn();
 
@@ -397,6 +409,199 @@ describe('useSubmit', () => {
             expect(mockAfterSubmit).toHaveBeenCalled();
             expect(mockSetServerError).not.toHaveBeenCalledWith(expect.objectContaining({message: 'afterSubmit failed'}));
             consoleError.mockRestore();
+        });
+    });
+
+    describe('onSuccessfulSubmit', () => {
+        beforeEach(() => {
+            jest.mocked(openModal).mockClear();
+            jest.mocked(onSubmit).mockClear();
+            jest.mocked(editPost).mockClear();
+            jest.mocked(unsetEditingPost).mockClear();
+            mockPrioritySubmitCheck.mockReset();
+            mockPrioritySubmitCheck.mockReturnValue(false);
+        });
+
+        it('should call onSuccessfulSubmit when notify-all confirmation completes successfully', async () => {
+            const onSuccessfulSubmit = jest.fn();
+            const state = getBaseState();
+            state.entities!.channels!.stats!.channel_id!.member_count = 10;
+            const draft = {...mockDraft, message: '@all', rootId: ''};
+
+            const {result} = renderHookWithContext(() => useSubmit(
+                draft,
+                mockPostError,
+                'channel_id',
+                '',
+                mockServerError,
+                mockLastBlurAt,
+                mockFocusTextbox,
+                mockSetServerError,
+                mockSetShowPreview,
+                mockHandleDraftChange,
+                mockPrioritySubmitCheck,
+                mockAfterOptimisticSubmit,
+                mockAfterSubmit,
+                false,
+                false,
+                'post_id',
+                undefined,
+                undefined,
+                onSuccessfulSubmit,
+            ), state);
+
+            await result.current[0]();
+
+            expect(onSubmit).not.toHaveBeenCalled();
+            expect(onSuccessfulSubmit).not.toHaveBeenCalled();
+
+            const modalProps = jest.mocked(openModal).mock.calls.at(-1)?.[0].dialogProps as {onConfirm: () => Promise<unknown>};
+            await modalProps.onConfirm();
+
+            expect(onSubmit).toHaveBeenCalled();
+            expect(onSuccessfulSubmit).toHaveBeenCalledTimes(1);
+        });
+
+        it('should not call onSuccessfulSubmit when a confirmed notify-all submit fails', async () => {
+            const onSuccessfulSubmit = jest.fn();
+            const state = getBaseState();
+            state.entities!.channels!.stats!.channel_id!.member_count = 10;
+            const draft = {...mockDraft, message: '@all', rootId: ''};
+            jest.mocked(onSubmit).mockReturnValueOnce(() => Promise.resolve({
+                error: {message: 'failed', server_error_id: 'api.error'},
+            }));
+
+            const {result} = renderHookWithContext(() => useSubmit(
+                draft,
+                mockPostError,
+                'channel_id',
+                '',
+                mockServerError,
+                mockLastBlurAt,
+                mockFocusTextbox,
+                mockSetServerError,
+                mockSetShowPreview,
+                mockHandleDraftChange,
+                mockPrioritySubmitCheck,
+                mockAfterOptimisticSubmit,
+                mockAfterSubmit,
+                false,
+                false,
+                'post_id',
+                undefined,
+                undefined,
+                onSuccessfulSubmit,
+            ), state);
+
+            await result.current[0]();
+
+            const modalProps = jest.mocked(openModal).mock.calls.at(-1)?.[0].dialogProps as {onConfirm: () => Promise<unknown>};
+            await modalProps.onConfirm();
+
+            expect(onSubmit).toHaveBeenCalled();
+            expect(onSuccessfulSubmit).not.toHaveBeenCalled();
+        });
+
+        it('should call onSuccessfulSubmit when priority confirmation completes successfully', async () => {
+            const onSuccessfulSubmit = jest.fn();
+            let capturedOnConfirm: (() => Promise<unknown>) | undefined;
+            mockPrioritySubmitCheck.mockImplementationOnce((onConfirm: () => void) => {
+                capturedOnConfirm = onConfirm as () => Promise<unknown>;
+                return true;
+            });
+            const draft = {...mockDraft, rootId: ''};
+
+            const {result} = renderHookWithContext(() => useSubmit(
+                draft,
+                mockPostError,
+                'channel_id',
+                '',
+                mockServerError,
+                mockLastBlurAt,
+                mockFocusTextbox,
+                mockSetServerError,
+                mockSetShowPreview,
+                mockHandleDraftChange,
+                mockPrioritySubmitCheck,
+                mockAfterOptimisticSubmit,
+                mockAfterSubmit,
+                false,
+                false,
+                'post_id',
+                undefined,
+                undefined,
+                onSuccessfulSubmit,
+            ), getBaseState());
+
+            await result.current[0]();
+
+            expect(onSubmit).not.toHaveBeenCalled();
+            expect(onSuccessfulSubmit).not.toHaveBeenCalled();
+            expect(capturedOnConfirm).toBeDefined();
+
+            await capturedOnConfirm!();
+
+            expect(onSubmit).toHaveBeenCalled();
+            expect(onSuccessfulSubmit).toHaveBeenCalledTimes(1);
+        });
+
+        it('should announce a successful edit before unsetting edit mode', async () => {
+            jest.useFakeTimers();
+            const onSuccessfulSubmit = jest.fn();
+            const rootPost = TestHelper.getPostMock({id: 'root_id', channel_id: 'channel_id'});
+            const state = getBaseState();
+            state.entities!.posts = {
+                posts: {
+                    root_id: rootPost,
+                },
+            };
+            state.views = {
+                posts: {
+                    editingPost: {
+                        postId: 'post_id',
+                        refocusId: '',
+                        show: true,
+                        isRHS: false,
+                    },
+                },
+            };
+
+            const {result} = renderHookWithContext(() => useSubmit(
+                mockDraft,
+                mockPostError,
+                'channel_id',
+                'root_id',
+                mockServerError,
+                mockLastBlurAt,
+                mockFocusTextbox,
+                mockSetServerError,
+                mockSetShowPreview,
+                mockHandleDraftChange,
+                mockPrioritySubmitCheck,
+                mockAfterOptimisticSubmit,
+                mockAfterSubmit,
+                false,
+                true,
+                'post_id',
+                undefined,
+                undefined,
+                onSuccessfulSubmit,
+            ), state);
+
+            await act(async () => {
+                await result.current[0]();
+            });
+
+            expect(editPost).toHaveBeenCalled();
+            expect(onSuccessfulSubmit).toHaveBeenCalledTimes(1);
+            expect(unsetEditingPost).not.toHaveBeenCalled();
+
+            await act(async () => {
+                jest.runOnlyPendingTimers();
+            });
+
+            expect(unsetEditingPost).toHaveBeenCalledTimes(1);
+            jest.useRealTimers();
         });
     });
 
