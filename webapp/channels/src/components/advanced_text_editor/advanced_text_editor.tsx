@@ -875,8 +875,12 @@ const AdvancedTextEditor = ({
             if (!messageStatusElement) {
                 return;
             }
+
+            // aria-live only re-announces when the text changes. Toggle a trailing
+            // NBSP character (not the literal "&nbsp;" string — textContent does not
+            // parse HTML entities) so successive successful sends still announce.
             if (messageStatusElement.textContent === 'Message Sent') {
-                messageStatusElement.textContent = 'Message Sent &nbsp;';
+                messageStatusElement.textContent = 'Message Sent\u00A0';
             } else {
                 messageStatusElement.textContent = 'Message Sent';
             }
@@ -888,11 +892,9 @@ const AdvancedTextEditor = ({
             return result;
         }
 
-        if (!schedulingInfo) {
-            announceMessageSent();
-            return result;
-        }
-
+        // Wait for the submit to finish before announcing. Announcing eagerly made
+        // screen readers hear "Message Sent" for failed replies/edits and skipped
+        // submits (for example when the thread root was deleted).
         return result.then((response) => {
             if (!response?.error && !response?.skipped) {
                 announceMessageSent();
@@ -1671,6 +1673,7 @@ const AdvancedTextEditor = ({
                 ref={messageStatusRef}
                 aria-live='assertive'
                 className='sr-only'
+                data-testid='messageSentStatus'
             />
             {linkPopoverEditor && !linkPopoverEditor.isDestroyed && (
                 <LinkPopover

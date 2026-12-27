@@ -3911,4 +3911,116 @@ describe('components/avanced_text_editor/advanced_text_editor', () => {
             });
         });
     });
+
+    describe('message sent status live region', () => {
+        const getMessageStatus = () => screen.getByTestId('messageSentStatus');
+
+        it('announces Message Sent after a successful submit', async () => {
+            renderWithContext(
+                <AdvancedTextEditor
+                    {...baseProps}
+                />,
+                initialState,
+            );
+
+            fireEvent.input(screen.getByTestId('post_textbox'), {target: {value: 'hello'}});
+            await userEvent.click(screen.getByTestId('SendMessageButton'));
+
+            await waitFor(() => {
+                expect(getMessageStatus().textContent).toBe('Message Sent');
+            });
+        });
+
+        it('re-announces successive sends with a trailing NBSP, not the literal &nbsp; text', async () => {
+            renderWithContext(
+                <AdvancedTextEditor
+                    {...baseProps}
+                />,
+                initialState,
+            );
+
+            const textbox = screen.getByTestId('post_textbox');
+            const sendButton = screen.getByTestId('SendMessageButton');
+
+            fireEvent.input(textbox, {target: {value: 'first'}});
+            await userEvent.click(sendButton);
+            await waitFor(() => {
+                expect(getMessageStatus().textContent).toBe('Message Sent');
+            });
+
+            fireEvent.input(textbox, {target: {value: 'second'}});
+            await userEvent.click(sendButton);
+            await waitFor(() => {
+                expect(getMessageStatus().textContent).toBe('Message Sent\u00A0');
+            });
+            expect(getMessageStatus().textContent).not.toContain('&nbsp;');
+
+            fireEvent.input(textbox, {target: {value: 'third'}});
+            await userEvent.click(sendButton);
+            await waitFor(() => {
+                expect(getMessageStatus().textContent).toBe('Message Sent');
+            });
+        });
+
+        it('does not announce Message Sent when submit fails', async () => {
+            mockedOnSubmit.mockImplementationOnce((() => () => Promise.resolve({
+                error: {message: 'failed', server_error_id: 'api.error'},
+            })) as unknown as typeof onSubmit);
+
+            renderWithContext(
+                <AdvancedTextEditor
+                    {...baseProps}
+                />,
+                initialState,
+            );
+
+            fireEvent.input(screen.getByTestId('post_textbox'), {target: {value: 'will fail'}});
+            await userEvent.click(screen.getByTestId('SendMessageButton'));
+
+            await waitFor(() => {
+                expect(mockedOnSubmit).toHaveBeenCalled();
+            });
+
+            // Allow any async announcement path to settle before asserting silence.
+            await act(async () => {
+                await Promise.resolve();
+            });
+            expect(getMessageStatus().textContent).toBe('');
+        });
+
+        it('does not announce Message Sent when a reply root post is deleted', async () => {
+            mockedOnSubmit.mockClear();
+            const rootId = 'deleted_root_id';
+            renderWithContext(
+                <AdvancedTextEditor
+                    {...baseProps}
+                    rootId={rootId}
+                />,
+                mergeObjects(initialState, {
+                    entities: {
+                        posts: {
+                            posts: {
+                                [rootId]: TestHelper.getPostMock({
+                                    id: rootId,
+                                    channel_id: channelId,
+                                    delete_at: 1,
+                                    state: 'DELETED' as const,
+                                }),
+                            },
+                        },
+                    },
+                }),
+            );
+
+            fireEvent.input(screen.getByPlaceholderText('Reply to this thread...'), {target: {value: 'I can take it'}});
+            await userEvent.click(screen.getByTestId('SendMessageButton'));
+
+            // Allow any async announcement path to settle before asserting silence.
+            await act(async () => {
+                await Promise.resolve();
+            });
+            expect(mockedOnSubmit).not.toHaveBeenCalled();
+            expect(getMessageStatus().textContent).toBe('');
+        });
+    });
 });
