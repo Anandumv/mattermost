@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -191,6 +192,184 @@ func binaryWebsocketHandler(t *testing.T, clientData map[string]any, doneCh chan
 			}
 		}
 	}
+}
+
+func drainWebSocketClient(cli *WebSocketClient) <-chan struct{} {
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		for range cli.EventChannel { //nolint:revive
+		}
+	}()
+	go func() {
+		for range cli.ResponseChannel { //nolint:revive
+		}
+	}()
+	return closed
+}
+
+func startCloseableWebsocketServer(t *testing.T) (string, func(), func()) {
+	t.Helper()
+
+	var mu sync.Mutex
+	var serverConn *websocket.Conn
+	connected := make(chan struct{}, 1)
+
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		upgrader := &websocket.Upgrader{
+			ReadBufferSize:  1024,
+			WriteBufferSize: 1024,
+		}
+		conn, err := upgrader.Upgrade(w, req, nil)
+		require.NoError(t, err)
+
+		mu.Lock()
+		serverConn = conn
+		mu.Unlock()
+		select {
+		case connected <- struct{}{}:
+		default:
+		}
+
+		for {
+			if _, _, err = conn.ReadMessage(); err != nil {
+				_ = conn.Close()
+				return
+			}
+		}
+	}))
+
+	var closeOnce sync.Once
+	closeConn := func() {
+		closeOnce.Do(func() {
+			select {
+			case <-connected:
+			case <-time.After(2 * time.Second):
+				require.Fail(t, "timed out waiting for websocket server connection")
+				return
+			}
+
+			mu.Lock()
+			conn := serverConn
+			mu.Unlock()
+			if conn != nil {
+				_ = conn.Close()
+			}
+		})
+	}
+
+	return strings.Replace(s.URL, "http://", "ws://", 1), closeConn, s.Close
+}
+
+func waitForWebSocketClientClose(t *testing.T, closed <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "timed out waiting for websocket client to close")
+	}
+}
+
+// TestWebSocketSendAfterDisconnect reproduces a panic when the server drops the
+// connection and the client keeps sending, for example UserTyping during a restart.
+func TestWebSocketSendAfterDisconnect(t *testing.T) {
+	url, closeConn, shutdown := startCloseableWebsocketServer(t)
+	defer shutdown()
+	defer closeConn()
+
+	cli, err := NewWebSocketClient4(url, "authToken")
+	require.NoError(t, err)
+	cli.Listen()
+	closed := drainWebSocketClient(cli)
+
+	cli.UserTyping("channel", "parentId")
+	closeConn()
+	waitForWebSocketClientClose(t, closed)
+	require.Equal(t, int32(1), atomic.LoadInt32(&cli.closed))
+	require.NotNil(t, cli.ListenError)
+
+	require.NotPanics(t, func() {
+		cli.UserTyping("channel", "parentId")
+		cli.GetStatuses()
+		cli.SendMessage("user_typing", map[string]any{"channel_id": "channel"})
+	})
+
+	err = cli.SendBinaryMessage("get_statuses", nil)
+	require.Error(t, err)
+}
+
+func TestWebSocketSendDuringCloseRace(t *testing.T) {
+	url, closeConn, shutdown := startCloseableWebsocketServer(t)
+	defer shutdown()
+	defer closeConn()
+
+	cli, err := NewWebSocketClient4(url, "authToken")
+	require.NoError(t, err)
+	cli.Listen()
+	closed := drainWebSocketClient(cli)
+
+	stop := make(chan struct{})
+	senderDone := make(chan struct{})
+	go func() {
+		defer close(senderDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				cli.UserTyping("channel", "parentId")
+			}
+		}
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	closeConn()
+	waitForWebSocketClientClose(t, closed)
+
+	require.NotPanics(t, func() {
+		cli.UserTyping("channel", "parentId")
+		cli.Close()
+	})
+	close(stop)
+
+	select {
+	case <-senderDone:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "timed out waiting for typing sender to stop")
+	}
+}
+
+func TestWebSocketReconnectAfterDisconnect(t *testing.T) {
+	url, closeConn, shutdown := startCloseableWebsocketServer(t)
+	defer shutdown()
+	defer closeConn()
+
+	cli, err := NewWebSocketClient4(url, "authToken")
+	require.NoError(t, err)
+	cli.Listen()
+	closed := drainWebSocketClient(cli)
+
+	cli.UserTyping("channel", "parentId")
+	closeConn()
+	waitForWebSocketClientClose(t, closed)
+
+	require.NotPanics(t, func() {
+		cli.UserTyping("channel", "parentId")
+	})
+
+	reconnectURL, reconnectClose, reconnectShutdown := startCloseableWebsocketServer(t)
+	defer reconnectShutdown()
+	defer reconnectClose()
+
+	reconnected, err := NewWebSocketClient4(reconnectURL, "authToken")
+	require.NoError(t, err)
+	reconnected.Listen()
+	defer reconnected.Close()
+	drainWebSocketClient(reconnected)
+
+	require.NotPanics(t, func() {
+		reconnected.UserTyping("channel", "parentId")
+	})
 }
 
 func TestWebSocketSendBinaryMessage(t *testing.T) {

@@ -109,7 +109,7 @@ func makeClient(dialer *websocket.Dialer, url, connectURL, authToken string, hea
 	}
 
 	client.configurePingHandling()
-	go client.writer()
+	go client.writer(client.writeChan, client.quitWriterChan, client.Conn)
 
 	client.SendMessage(string(WebsocketAuthenticationChallenge), map[string]any{"token": authToken})
 
@@ -149,7 +149,7 @@ func (wsc *WebSocketClient) ConnectWithDialer(dialer *websocket.Dialer) *AppErro
 	if atomic.CompareAndSwapInt32(&wsc.closed, 1, 0) {
 		wsc.writeChan = make(chan writeMessage)
 		wsc.quitWriterChan = make(chan struct{})
-		go wsc.writer()
+		go wsc.writer(wsc.writeChan, wsc.quitWriterChan, wsc.Conn)
 		wsc.resetTimerChan = make(chan struct{})
 		wsc.quitPingWatchdog = make(chan struct{})
 	}
@@ -169,31 +169,47 @@ func (wsc *WebSocketClient) Close() {
 	if !atomic.CompareAndSwapInt32(&wsc.closed, 0, 1) {
 		return
 	}
-	wsc.quitWriterChan <- struct{}{}
-	close(wsc.writeChan)
+	// Close the quit channel instead of writeChan so in-flight senders can
+	// observe shutdown without panicking on a closed writeChan.
+	close(wsc.quitWriterChan)
 	// We close the connection, which breaks the reader loop.
 	// Then we let the defer block in the reader do further cleanup.
 	wsc.Conn.Close()
 }
 
 // TODO: un-export the Conn so that Write methods go through the writer
-func (wsc *WebSocketClient) writer() {
+func (wsc *WebSocketClient) writer(writeChan <-chan writeMessage, quitWriterChan <-chan struct{}, conn *websocket.Conn) {
 	for {
 		select {
-		case msg := <-wsc.writeChan:
+		case msg := <-writeChan:
 			switch msg.msgType {
 			case msgTypeJSON:
-				wsc.Conn.WriteJSON(msg.data)
+				conn.WriteJSON(msg.data)
 			case msgTypeBinary:
 				if data, ok := msg.data.([]byte); ok {
-					wsc.Conn.WriteMessage(websocket.BinaryMessage, data)
+					conn.WriteMessage(websocket.BinaryMessage, data)
 				}
 			case msgTypePong:
-				wsc.Conn.WriteMessage(websocket.PongMessage, []byte{})
+				conn.WriteMessage(websocket.PongMessage, []byte{})
 			}
-		case <-wsc.quitWriterChan:
+		case <-quitWriterChan:
 			return
 		}
+	}
+}
+
+func (wsc *WebSocketClient) enqueueWrite(msg writeMessage) bool {
+	writeChan := wsc.writeChan
+	quitWriterChan := wsc.quitWriterChan
+	if writeChan == nil || quitWriterChan == nil {
+		return false
+	}
+
+	select {
+	case <-quitWriterChan:
+		return false
+	case writeChan <- msg:
+		return true
 	}
 }
 
@@ -208,8 +224,8 @@ func (wsc *WebSocketClient) Listen() {
 	// Therefore, we let the cleanup of the reader stuff rely on closing the connection
 	// and then we do the cleanup in the defer block.
 	//
-	// First, we close some channels and then CAS to 1 and proceed to close the writer chan also.
-	// This is needed because then the defer clause does not double-close the writer when (2) happens.
+	// First, we close some channels and then CAS to 1 and proceed to stop the writer.
+	// This is needed because then the defer clause does not stop the writer twice when (2) happens.
 	// But if (1) happens, we set the closed bit, and close the rest of the stuff.
 	go func() {
 		defer func() {
@@ -221,8 +237,7 @@ func (wsc *WebSocketClient) Listen() {
 			if !atomic.CompareAndSwapInt32(&wsc.closed, 0, 1) {
 				return
 			}
-			wsc.quitWriterChan <- struct{}{}
-			close(wsc.writeChan)
+			close(wsc.quitWriterChan)
 			wsc.Conn.Close() // This can most likely be removed. Needs to be checked.
 		}()
 
@@ -268,22 +283,25 @@ func (wsc *WebSocketClient) Listen() {
 	}()
 }
 
+func (wsc *WebSocketClient) nextSeq() int64 {
+	return atomic.AddInt64(&wsc.Sequence, 1) - 1
+}
+
 func (wsc *WebSocketClient) SendMessage(action string, data map[string]any) {
 	req := &WebSocketRequest{}
-	req.Seq = wsc.Sequence
+	req.Seq = wsc.nextSeq()
 	req.Action = action
 	req.Data = data
 
-	wsc.Sequence++
-	wsc.writeChan <- writeMessage{
+	wsc.enqueueWrite(writeMessage{
 		msgType: msgTypeJSON,
 		data:    req,
-	}
+	})
 }
 
 func (wsc *WebSocketClient) SendBinaryMessage(action string, data map[string]any) error {
 	req := &WebSocketRequest{}
-	req.Seq = wsc.Sequence
+	req.Seq = wsc.nextSeq()
 	req.Action = action
 	req.Data = data
 
@@ -292,10 +310,11 @@ func (wsc *WebSocketClient) SendBinaryMessage(action string, data map[string]any
 		return fmt.Errorf("failed to marshal request to msgpack: %w", err)
 	}
 
-	wsc.Sequence++
-	wsc.writeChan <- writeMessage{
+	if !wsc.enqueueWrite(writeMessage{
 		msgType: msgTypeBinary,
 		data:    binaryData,
+	}) {
+		return fmt.Errorf("websocket client closed")
 	}
 
 	return nil
@@ -354,17 +373,32 @@ func (wsc *WebSocketClient) UpdateActiveThread(isThreadView bool, channelID stri
 func (wsc *WebSocketClient) configurePingHandling() {
 	wsc.Conn.SetPingHandler(wsc.pingHandler)
 	wsc.pingTimeoutTimer = time.NewTimer(time.Second * (60 + PingTimeoutBufferSeconds))
-	go wsc.pingWatchdog()
+	go wsc.pingWatchdog(wsc.resetTimerChan, wsc.quitPingWatchdog, wsc.pingTimeoutTimer)
 }
 
 func (wsc *WebSocketClient) pingHandler(appData string) error {
 	if atomic.LoadInt32(&wsc.closed) == 1 {
 		return nil
 	}
-	wsc.resetTimerChan <- struct{}{}
-	wsc.writeChan <- writeMessage{
-		msgType: msgTypePong,
+
+	resetTimerChan := wsc.resetTimerChan
+	quitPingWatchdog := wsc.quitPingWatchdog
+	quitWriterChan := wsc.quitWriterChan
+	if resetTimerChan == nil || quitPingWatchdog == nil || quitWriterChan == nil {
+		return nil
 	}
+
+	select {
+	case <-quitWriterChan:
+		return nil
+	case <-quitPingWatchdog:
+		return nil
+	case resetTimerChan <- struct{}{}:
+	}
+
+	wsc.enqueueWrite(writeMessage{
+		msgType: msgTypePong,
+	})
 	return nil
 }
 
@@ -373,19 +407,24 @@ func (wsc *WebSocketClient) pingHandler(appData string) error {
 // after draining it. And if the timer naturally expires, we also extend it to prevent it from
 // being deadlocked when the resetTimerChan case runs. Because timer.Stop would return false,
 // and the code would be forever stuck trying to read from C.
-func (wsc *WebSocketClient) pingWatchdog() {
+func (wsc *WebSocketClient) pingWatchdog(resetTimerChan <-chan struct{}, quitPingWatchdog <-chan struct{}, pingTimeoutTimer *time.Timer) {
+	defer pingTimeoutTimer.Stop()
+
 	for {
 		select {
-		case <-wsc.resetTimerChan:
-			if !wsc.pingTimeoutTimer.Stop() {
-				<-wsc.pingTimeoutTimer.C
+		case _, ok := <-resetTimerChan:
+			if !ok {
+				return
 			}
-			wsc.pingTimeoutTimer.Reset(time.Second * (60 + PingTimeoutBufferSeconds))
+			if !pingTimeoutTimer.Stop() {
+				<-pingTimeoutTimer.C
+			}
+			pingTimeoutTimer.Reset(time.Second * (60 + PingTimeoutBufferSeconds))
 
-		case <-wsc.pingTimeoutTimer.C:
+		case <-pingTimeoutTimer.C:
 			wsc.PingTimeoutChannel <- true
-			wsc.pingTimeoutTimer.Reset(time.Second * (60 + PingTimeoutBufferSeconds))
-		case <-wsc.quitPingWatchdog:
+			pingTimeoutTimer.Reset(time.Second * (60 + PingTimeoutBufferSeconds))
+		case <-quitPingWatchdog:
 			return
 		}
 	}
